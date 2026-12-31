@@ -48,6 +48,7 @@ pub enum KccOperation {
     Open,
     EnumerateBindingKeys,
     GetBindingKey,
+    SetKemAlgorithmAllowed,
 }
 
 impl KccOperation {
@@ -83,6 +84,9 @@ impl KccOperation {
             },
             Self::GetBindingKey => OperationDescriptor {
                 name: "get_binding_key",
+            },
+            Self::SetKemAlgorithmAllowed => OperationDescriptor {
+                name: "set_kem_algorithm_allowed",
             },
         }
     }

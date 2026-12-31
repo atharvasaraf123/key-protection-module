@@ -74,4 +74,28 @@ fn key_record_is_redacted_for_debug_and_display() {
     let key_record = KeyRecord::create_binding_key(algorithm, Duration::from_secs(60))
         .expect("binding key creation should succeed");
     assert_redacted(&key_record);
+
+    struct RestoreXWing(bool);
+    impl Drop for RestoreXWing {
+        fn drop(&mut self) {
+            let _ = km_common::key_types::set_kem_algorithm_allowed(
+                KemAlgorithm::Mlkem768X25519,
+                self.0,
+            );
+        }
+    }
+    let _restore = RestoreXWing(km_common::key_types::is_kem_algorithm_allowed(
+        KemAlgorithm::Mlkem768X25519,
+    ));
+    km_common::key_types::set_kem_algorithm_allowed(KemAlgorithm::Mlkem768X25519, true)
+        .expect("enabling X-Wing allowlist should succeed");
+
+    let xwing_algorithm = HpkeAlgorithm {
+        kem: KemAlgorithm::Mlkem768X25519 as i32,
+        kdf: KdfAlgorithm::HkdfSha256 as i32,
+        aead: AeadAlgorithm::Aes256Gcm as i32,
+    };
+    let xwing_key_record = KeyRecord::create_binding_key(xwing_algorithm, Duration::from_secs(60))
+        .expect("X-Wing binding key creation should succeed");
+    assert_redacted(&xwing_key_record);
 }

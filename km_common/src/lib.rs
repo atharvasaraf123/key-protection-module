@@ -89,6 +89,25 @@ where
     ffi_call_i32_with_reporter(operation, f, telemetry::report_failure)
 }
 
+/// Enables or disables a KEM algorithm in the runtime allowlist.
+///
+/// By default only `KEM_ALGORITHM_DHKEM_X25519_HKDF_SHA256` is enabled.
+///
+/// # Safety
+/// This function is marked unsafe for FFI consistency; it does not dereference
+/// raw pointers, but modifies the process-wide algorithm allowlist.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn key_manager_set_kem_algorithm_allowed(
+    kem_algorithm: i32,
+    allowed: bool,
+) -> Status {
+    ffi_call(KccOperation::SetKemAlgorithmAllowed, || {
+        let kem = proto::KemAlgorithm::try_from(kem_algorithm)
+            .map_err(|_| Status::UnsupportedAlgorithm)?;
+        key_types::set_kem_algorithm_allowed(kem, allowed)
+    })
+}
+
 pub mod crypto;
 pub mod key_types;
 pub mod protected_mem;
@@ -129,5 +148,35 @@ mod tests {
                 kind: telemetry::FailureKind::Error,
             })
         );
+    }
+
+    #[test]
+    fn ffi_set_kem_algorithm_allowed_toggles_and_validates() {
+        let _guard = key_types::AllowlistTestGuard::with_xwing_enabled(false);
+        assert!(!key_types::is_kem_algorithm_allowed(
+            proto::KemAlgorithm::Mlkem768X25519
+        ));
+
+        let status = unsafe {
+            key_manager_set_kem_algorithm_allowed(proto::KemAlgorithm::Mlkem768X25519 as i32, true)
+        };
+        assert_eq!(status, Status::Success);
+        assert!(key_types::is_kem_algorithm_allowed(
+            proto::KemAlgorithm::Mlkem768X25519
+        ));
+
+        let status = unsafe {
+            key_manager_set_kem_algorithm_allowed(proto::KemAlgorithm::Mlkem768X25519 as i32, false)
+        };
+        assert_eq!(status, Status::Success);
+        assert!(!key_types::is_kem_algorithm_allowed(
+            proto::KemAlgorithm::Mlkem768X25519
+        ));
+
+        // Unspecified and unknown enum values must be rejected.
+        for bad_kem in [proto::KemAlgorithm::Unspecified as i32, 999] {
+            let status = unsafe { key_manager_set_kem_algorithm_allowed(bad_kem, true) };
+            assert_eq!(status, Status::UnsupportedAlgorithm);
+        }
     }
 }

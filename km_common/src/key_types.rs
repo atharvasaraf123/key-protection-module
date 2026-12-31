@@ -3,9 +3,70 @@ use crate::crypto::{PublicKey, secret_box};
 use crate::protected_mem::Vault;
 use crate::proto::{AeadAlgorithm, HpkeAlgorithm, KdfAlgorithm, KemAlgorithm};
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant};
 use uuid::Uuid;
+
+// Process-wide KEM algorithm allowlist. X25519 is enabled by default;
+// X-Wing (`KEM_ALGORITHM_MLKEM768_X25519`) is disabled until explicitly enabled at startup.
+static ALLOW_X25519: AtomicBool = AtomicBool::new(true);
+static ALLOW_XWING: AtomicBool = AtomicBool::new(false);
+
+/// Returns whether `kem` is currently enabled by the process-wide KEM allowlist.
+pub fn is_kem_algorithm_allowed(kem: KemAlgorithm) -> bool {
+    match kem {
+        KemAlgorithm::DhkemX25519HkdfSha256 => ALLOW_X25519.load(Ordering::Relaxed),
+        KemAlgorithm::Mlkem768X25519 => ALLOW_XWING.load(Ordering::Relaxed),
+        KemAlgorithm::Unspecified => false,
+    }
+}
+
+/// Enables or disables `kem` in the process-wide KEM allowlist.
+pub fn set_kem_algorithm_allowed(kem: KemAlgorithm, allowed: bool) -> Result<(), crate::Status> {
+    match kem {
+        KemAlgorithm::DhkemX25519HkdfSha256 => {
+            ALLOW_X25519.store(allowed, Ordering::Relaxed);
+            Ok(())
+        }
+        KemAlgorithm::Mlkem768X25519 => {
+            ALLOW_XWING.store(allowed, Ordering::Relaxed);
+            Ok(())
+        }
+        KemAlgorithm::Unspecified => Err(crate::Status::UnsupportedAlgorithm),
+    }
+}
+
+/// Serializes tests that mutate the process-wide KEM allowlist and restores the previous state on drop.
+#[cfg(any(test, feature = "test-utils"))]
+pub struct AllowlistTestGuard {
+    _lock: std::sync::MutexGuard<'static, ()>,
+    prev_x25519: bool,
+    prev_xwing: bool,
+}
+
+#[cfg(any(test, feature = "test-utils"))]
+impl AllowlistTestGuard {
+    pub fn with_xwing_enabled(enabled: bool) -> Self {
+        static TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        let lock = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let prev_x25519 = ALLOW_X25519.load(Ordering::Relaxed);
+        let prev_xwing = ALLOW_XWING.swap(enabled, Ordering::Relaxed);
+        Self {
+            _lock: lock,
+            prev_x25519,
+            prev_xwing,
+        }
+    }
+}
+
+#[cfg(any(test, feature = "test-utils"))]
+impl Drop for AllowlistTestGuard {
+    fn drop(&mut self) {
+        ALLOW_X25519.store(self.prev_x25519, Ordering::Relaxed);
+        ALLOW_XWING.store(self.prev_xwing, Ordering::Relaxed);
+    }
+}
 
 #[cfg(not(test))]
 const REAPER_INTERVAL_SECS: u64 = 60;
@@ -163,10 +224,10 @@ impl KeyRecord {
         binding_public_key: PublicKey,
         expiry: Duration,
     ) -> Result<Self, crate::Status> {
-        // Validate that the binding key is compatible with the algorithm suite.
-        // Currently only X25519 is supported.
+        // Validate that the binding key matches the requested KEM algorithm.
         match (&binding_public_key, KemAlgorithm::try_from(algo.kem)) {
-            (PublicKey::X25519(_), Ok(KemAlgorithm::DhkemX25519HkdfSha256)) => (),
+            (PublicKey::X25519(_), Ok(KemAlgorithm::DhkemX25519HkdfSha256))
+            | (PublicKey::XWing(_), Ok(KemAlgorithm::Mlkem768X25519)) => (),
             _ => return Err(crate::Status::InvalidKey),
         }
 
@@ -187,20 +248,24 @@ impl KeyRecord {
     where
         F: FnOnce(HpkeAlgorithm, PublicKey) -> KeySpec,
     {
-        let (
-            Ok(KemAlgorithm::DhkemX25519HkdfSha256),
-            Ok(KdfAlgorithm::HkdfSha256),
-            Ok(AeadAlgorithm::Aes256Gcm),
-        ) = (
+        let kem = match (
             KemAlgorithm::try_from(algo.kem),
             KdfAlgorithm::try_from(algo.kdf),
             AeadAlgorithm::try_from(algo.aead),
-        )
-        else {
-            return Err(crate::Status::UnsupportedAlgorithm);
+        ) {
+            (
+                Ok(kem @ (KemAlgorithm::DhkemX25519HkdfSha256 | KemAlgorithm::Mlkem768X25519)),
+                Ok(KdfAlgorithm::HkdfSha256),
+                Ok(AeadAlgorithm::Aes256Gcm),
+            ) => kem,
+            _ => return Err(crate::Status::UnsupportedAlgorithm),
         };
 
-        let (pub_key, priv_key) = crypto::generate_keypair(KemAlgorithm::DhkemX25519HkdfSha256)?;
+        if !is_kem_algorithm_allowed(kem) {
+            return Err(crate::Status::UnsupportedAlgorithm);
+        }
+
+        let (pub_key, priv_key) = crypto::generate_keypair(kem)?;
 
         let id = Uuid::new_v4();
         let vault = Vault::new(secret_box::SecretBox::from(priv_key))
@@ -521,5 +586,144 @@ mod tests {
         assert_eq!(total_count, 1);
         assert_eq!(keys.len(), 1);
         assert_eq!(keys[0].id, id2);
+    }
+
+    fn xwing_algo() -> HpkeAlgorithm {
+        HpkeAlgorithm {
+            kem: KemAlgorithm::Mlkem768X25519 as i32,
+            kdf: KdfAlgorithm::HkdfSha256 as i32,
+            aead: AeadAlgorithm::Aes256Gcm as i32,
+        }
+    }
+
+    #[test]
+    fn test_xwing_rejected_when_allowlist_disabled() {
+        let _guard = AllowlistTestGuard::with_xwing_enabled(false);
+        let algo = xwing_algo();
+        let expiry = Duration::from_secs(3600);
+
+        assert!(!is_kem_algorithm_allowed(KemAlgorithm::Mlkem768X25519));
+        assert!(is_kem_algorithm_allowed(
+            KemAlgorithm::DhkemX25519HkdfSha256
+        ));
+        assert!(!is_kem_algorithm_allowed(KemAlgorithm::Unspecified));
+
+        assert!(matches!(
+            KeyRecord::create_binding_key(algo.clone(), expiry),
+            Err(crate::Status::UnsupportedAlgorithm)
+        ));
+
+        let xwing_pk =
+            PublicKey::from_bytes(KemAlgorithm::Mlkem768X25519, vec![9u8; 1216]).unwrap();
+        assert!(matches!(
+            KeyRecord::create_bound_kem_key(algo, xwing_pk, expiry),
+            Err(crate::Status::UnsupportedAlgorithm)
+        ));
+    }
+
+    #[test]
+    fn test_xwing_binding_and_bound_kem_key_creation() {
+        let _guard = AllowlistTestGuard::with_xwing_enabled(true);
+        let algo = xwing_algo();
+        let expiry = Duration::from_secs(3600);
+
+        let binding_record =
+            KeyRecord::create_binding_key(algo.clone(), expiry).expect("X-Wing binding key failed");
+        let binding_pk = match &binding_record.meta.spec {
+            KeySpec::Binding {
+                algo: a,
+                binding_public_key,
+            } => {
+                assert_eq!(a.kem, algo.kem);
+                assert_eq!(binding_public_key.as_bytes().len(), 1216);
+                binding_public_key.clone()
+            }
+            _ => panic!("unexpected KeySpec variant"),
+        };
+        assert!(matches!(
+            binding_record.get_private_key().unwrap(),
+            crypto::PrivateKey::XWing(_)
+        ));
+
+        let kem_record = KeyRecord::create_bound_kem_key(algo.clone(), binding_pk.clone(), expiry)
+            .expect("X-Wing bound KEM key failed");
+        match &kem_record.meta.spec {
+            KeySpec::KemWithBindingPub {
+                algo: a,
+                kem_public_key,
+                binding_public_key,
+            } => {
+                assert_eq!(a.kem, algo.kem);
+                assert_eq!(kem_public_key.as_bytes().len(), 1216);
+                assert_eq!(*binding_public_key, binding_pk);
+            }
+            _ => panic!("unexpected KeySpec variant"),
+        }
+        assert!(matches!(
+            kem_record.get_private_key().unwrap(),
+            crypto::PrivateKey::XWing(_)
+        ));
+    }
+
+    #[test]
+    fn test_mixed_kem_and_binding_algorithms_rejected() {
+        let _guard = AllowlistTestGuard::with_xwing_enabled(true);
+        let expiry = Duration::from_secs(3600);
+        let x25519_algo = HpkeAlgorithm {
+            kem: KemAlgorithm::DhkemX25519HkdfSha256 as i32,
+            kdf: KdfAlgorithm::HkdfSha256 as i32,
+            aead: AeadAlgorithm::Aes256Gcm as i32,
+        };
+        let xwing_algo = xwing_algo();
+
+        let x25519_pk =
+            PublicKey::from_bytes(KemAlgorithm::DhkemX25519HkdfSha256, vec![7u8; 32]).unwrap();
+        let xwing_pk =
+            PublicKey::from_bytes(KemAlgorithm::Mlkem768X25519, vec![9u8; 1216]).unwrap();
+
+        assert!(matches!(
+            KeyRecord::create_bound_kem_key(xwing_algo, x25519_pk, expiry),
+            Err(crate::Status::InvalidKey)
+        ));
+        assert!(matches!(
+            KeyRecord::create_bound_kem_key(x25519_algo, xwing_pk, expiry),
+            Err(crate::Status::InvalidKey)
+        ));
+    }
+
+    #[test]
+    fn test_remove_xwing_key_zeroizes_vault() {
+        use memmap2::MmapMut;
+        use std::os::unix::io::{AsRawFd, FromRawFd};
+
+        let _guard = AllowlistTestGuard::with_xwing_enabled(true);
+        let registry = KeyRegistry::default();
+        let record = KeyRecord::create_binding_key(xwing_algo(), Duration::from_secs(3600))
+            .expect("failed to create X-Wing key");
+
+        let id = record.meta.id;
+        registry.add_key(record);
+
+        let removed = registry.remove_key(&id).expect("Key should be present");
+        let fd = removed.private_key.as_raw_fd();
+        let len = removed.private_key.get_secret().as_slice().len();
+        assert_eq!(len, 32);
+
+        // SAFETY: `fd` is an open memfd_secret owned by `removed`; we duplicate it for the spy mapping.
+        let spy = unsafe {
+            let fd_dup = libc::dup(fd);
+            let file = std::fs::File::from_raw_fd(fd_dup);
+            MmapMut::map_mut(&file).expect("Failed to map spy")
+        };
+
+        assert_eq!(&spy[..len], removed.private_key.get_secret().as_slice());
+        assert!(!spy[..len].iter().all(|&b| b == 0));
+
+        drop(removed);
+
+        assert!(
+            spy[..len].iter().all(|&b| b == 0),
+            "X-Wing key material was not zeroized on drop"
+        );
     }
 }
